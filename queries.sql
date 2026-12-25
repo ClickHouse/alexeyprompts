@@ -1,5 +1,5 @@
 -- Analytical queries for Claude Code session data
--- All operate on claude_code.raw (see schema.sql).
+-- Use FINAL to see Codex rollbacks and deduplicate re-uploaded rows before merges.
 --
 -- Plain scalar fields are read as data.field::Type -- they are JSON type hints,
 -- so this reads native typed subcolumns, not the dynamic JSON. Computed values
@@ -18,7 +18,8 @@ SELECT
     countIf(data.type::String = 'progress') AS progress_updates,
     uniqExact(data.sessionId::String) AS sessions,
     uniqExact(project) AS projects
-FROM claude_code.raw;
+FROM claude_code.raw FINAL
+WHERE data.type::String != 'codex_removed';
 
 -- 2. Daily activity
 SELECT
@@ -27,7 +28,7 @@ SELECT
     countIf(data.type::String = 'assistant') AS assistant_msgs,
     uniqExact(data.sessionId::String) AS sessions,
     sum(data.message.usage.output_tokens::UInt64) AS output_tokens
-FROM claude_code.raw
+FROM claude_code.raw FINAL
 WHERE data.type::String IN ('user', 'assistant')
 GROUP BY day
 ORDER BY day;
@@ -39,7 +40,7 @@ SELECT
     countIf(data.type::String = 'assistant') AS assistant_msgs,
     uniqExact(data.sessionId::String) AS sessions,
     sum(data.message.usage.output_tokens::UInt64) AS output_tokens
-FROM claude_code.raw
+FROM claude_code.raw FINAL
 WHERE data.type::String IN ('user', 'assistant')
 GROUP BY project
 ORDER BY user_msgs DESC;
@@ -53,7 +54,7 @@ SELECT
     sum(data.message.usage.cache_read_input_tokens::UInt64) AS cache_read,
     sum(data.message.usage.cache_creation_input_tokens::UInt64) AS cache_creation,
     uniqExact(data.sessionId::String) AS sessions
-FROM claude_code.raw
+FROM claude_code.raw FINAL
 WHERE data.type::String = 'assistant'
     AND data.message.model::String NOT IN ('', '<synthetic>')
 GROUP BY model
@@ -64,7 +65,7 @@ SELECT
     block.name::String AS tool_name,
     count() AS calls,
     uniqExact(data.sessionId::String) AS sessions
-FROM claude_code.raw
+FROM claude_code.raw FINAL
 ARRAY JOIN data.message.content::Array(JSON) AS block
 WHERE data.type::String = 'assistant'
     AND content_kind LIKE 'Array%'
@@ -77,7 +78,7 @@ SELECT
     toHour(ts) AS hour,
     countIf(data.type::String = 'user') AS user_msgs,
     countIf(data.type::String = 'assistant') AS assistant_msgs
-FROM claude_code.raw
+FROM claude_code.raw FINAL
 WHERE data.type::String IN ('user', 'assistant')
 GROUP BY hour
 ORDER BY hour;
@@ -90,7 +91,7 @@ SELECT
     avg(data.message.usage.input_tokens::UInt64) AS avg_input,
     max(data.message.usage.output_tokens::UInt64) AS max_output,
     avg(data.message.usage.cache_read_input_tokens::UInt64) AS avg_cache_read
-FROM claude_code.raw
+FROM claude_code.raw FINAL
 WHERE data.type::String = 'assistant'
     AND data.message.model::String NOT IN ('', '<synthetic>')
 GROUP BY model;
@@ -105,7 +106,7 @@ SELECT
     countIf(data.type::String = 'user') AS user_msgs,
     countIf(data.type::String = 'assistant') AS assistant_msgs,
     sum(data.message.usage.output_tokens::UInt64) AS output_tokens
-FROM claude_code.raw
+FROM claude_code.raw FINAL
 WHERE data.type::String IN ('user', 'assistant')
 GROUP BY session_id, project
 ORDER BY duration_sec DESC
@@ -118,7 +119,7 @@ SELECT
     countIf(data.type::String = 'user') AS user_msgs,
     countIf(data.type::String = 'assistant') AS assistant_msgs,
     sum(data.message.usage.output_tokens::UInt64) AS output_tokens
-FROM claude_code.raw
+FROM claude_code.raw FINAL
 WHERE data.type::String IN ('user', 'assistant')
 GROUP BY session_id, project
 ORDER BY output_tokens DESC
@@ -130,7 +131,7 @@ SELECT
     project,
     ts,
     left(root_text, 150) AS question
-FROM claude_code.raw
+FROM claude_code.raw FINAL
 WHERE is_root_user
     AND root_text != ''
 ORDER BY ts DESC
@@ -142,7 +143,7 @@ SELECT
     data.sessionId::String AS session_id,
     ts,
     data.durationMs::UInt32 / 1000.0 AS duration_sec
-FROM claude_code.raw
+FROM claude_code.raw FINAL
 WHERE data.type::String = 'system' AND data.subtype::String = 'turn_duration'
 ORDER BY data.durationMs::UInt32 DESC
 LIMIT 20;
@@ -153,7 +154,7 @@ SELECT
     avg(data.durationMs::UInt32) / 1000 AS avg_sec,
     max(data.durationMs::UInt32) / 1000 AS max_sec,
     count() AS turns
-FROM claude_code.raw
+FROM claude_code.raw FINAL
 WHERE data.type::String = 'system' AND data.subtype::String = 'turn_duration'
 GROUP BY project
 ORDER BY avg_sec DESC;
@@ -165,7 +166,7 @@ SELECT
     sum(data.message.usage.output_tokens::UInt64) AS output_tokens,
     sum(data.message.usage.cache_read_input_tokens::UInt64) AS cache_read,
     sum(data.message.usage.cache_creation_input_tokens::UInt64) AS cache_creation
-FROM claude_code.raw
+FROM claude_code.raw FINAL
 WHERE data.type::String = 'assistant'
 GROUP BY week
 ORDER BY week;
@@ -176,7 +177,7 @@ SELECT
     data.prNumber::UInt32 AS pr,
     data.prUrl::String AS url,
     ts
-FROM claude_code.raw
+FROM claude_code.raw FINAL
 WHERE data.type::String = 'pr-link'
 ORDER BY ts DESC;
 
@@ -184,7 +185,7 @@ ORDER BY ts DESC;
 SELECT
     data.summary::String AS summary,
     project
-FROM claude_code.raw
+FROM claude_code.raw FINAL
 WHERE data.type::String = 'summary' AND data.summary::String != ''
 ORDER BY path;
 
@@ -194,7 +195,7 @@ SELECT
     project,
     countIf(data.type::String = 'user') AS user_msgs,
     uniqExact(data.sessionId::String) AS sessions
-FROM claude_code.raw
+FROM claude_code.raw FINAL
 WHERE data.gitBranch::String != '' AND data.type::String IN ('user', 'assistant')
 GROUP BY branch, project
 ORDER BY user_msgs DESC
@@ -206,7 +207,7 @@ SELECT
     min(ts) AS first_seen,
     max(ts) AS last_seen,
     uniqExact(data.sessionId::String) AS sessions
-FROM claude_code.raw
+FROM claude_code.raw FINAL
 WHERE data.version::String != '' AND data.type::String = 'user'
 GROUP BY version
 ORDER BY first_seen;
@@ -218,7 +219,7 @@ SELECT
     sum(data.message.usage.cache_creation_input_tokens::UInt64) AS cache_created,
     if(cache_read + cache_created > 0,
        round(cache_read * 100.0 / (cache_read + cache_created), 1), 0) AS cache_hit_pct
-FROM claude_code.raw
+FROM claude_code.raw FINAL
 WHERE data.type::String = 'assistant'
 GROUP BY day
 ORDER BY day;
@@ -228,7 +229,7 @@ SELECT
     block.input.command::String AS cmd,
     block.input.description::String AS descr,
     count() AS times
-FROM claude_code.raw
+FROM claude_code.raw FINAL
 ARRAY JOIN data.message.content::Array(JSON) AS block
 WHERE data.type::String = 'assistant'
     AND content_kind LIKE 'Array%'
@@ -243,7 +244,7 @@ SELECT
     block.input.file_path::String AS file,
     block.name::String AS tool,
     count() AS times
-FROM claude_code.raw
+FROM claude_code.raw FINAL
 ARRAY JOIN data.message.content::Array(JSON) AS block
 WHERE data.type::String = 'assistant'
     AND content_kind LIKE 'Array%'
@@ -258,7 +259,7 @@ SELECT
     block.input.pattern::String AS pattern,
     count() AS times,
     uniqExact(data.sessionId::String) AS sessions
-FROM claude_code.raw
+FROM claude_code.raw FINAL
 ARRAY JOIN data.message.content::Array(JSON) AS block
 WHERE data.type::String = 'assistant'
     AND content_kind LIKE 'Array%'
@@ -273,7 +274,7 @@ SELECT
     block.input.subagent_type::String AS subagent,
     left(block.input.prompt::String, 100) AS prompt_preview,
     count() AS times
-FROM claude_code.raw
+FROM claude_code.raw FINAL
 ARRAY JOIN data.message.content::Array(JSON) AS block
 WHERE data.type::String = 'assistant'
     AND content_kind LIKE 'Array%'
@@ -289,7 +290,7 @@ SELECT
     toDateTime(data.timestamp::UInt64 / 1000) AS ts,
     data.project::String AS project,
     left(data.display::String, 200) AS prompt
-FROM claude_code.raw
+FROM claude_code.raw FINAL
 WHERE path LIKE '%history.jsonl'
 ORDER BY ts DESC
 LIMIT 20;
@@ -309,7 +310,7 @@ SELECT
     data.sessionId::String AS session_id,
     any(project) AS project,
     count() AS hits
-FROM claude_code.raw
+FROM claude_code.raw FINAL
 WHERE search_text LIKE '%clickhouse%'
 GROUP BY session_id
 ORDER BY hits DESC

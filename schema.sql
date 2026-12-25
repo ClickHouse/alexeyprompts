@@ -104,8 +104,9 @@ CREATE TABLE IF NOT EXISTS claude_code.raw
 -- whole, so duplicate rows live in separate parts until the next background
 -- merge. Interactive queries that aggregate (sums, counts) or list rows must add
 -- FINAL to dedup at read time -- otherwise un-merged duplicates double-count
--- tokens/lines/messages and render duplicate transcript rows. (Membership/min-
--- only queries, e.g. the full-text search, are dup-invariant and skip FINAL.)
+-- tokens/lines/messages and render duplicate transcript rows. Codex rollbacks
+-- replace discarded rows with empty codex_removed records. Use FINAL for search
+-- too, so the discarded text stops matching immediately.
 -- On ClickHouse Cloud this becomes SharedReplacingMergeTree, which supports FINAL.
 ENGINE = ReplacingMergeTree
 ORDER BY (data.sessionId::String, data.timestamp::String, data.uuid::String);
