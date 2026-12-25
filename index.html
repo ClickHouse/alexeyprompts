@@ -938,10 +938,15 @@ const PRICING = {
     'sonnet-5+': { input: 2, output: 10, cache_read: 0.20, cache_creation: 2.50 },
     sonnet:      { input: 3, output: 15, cache_read: 0.30, cache_creation: 3.75 },
     haiku:       { input: 1, output: 5, cache_read: 0.10, cache_creation: 1.25 },
-    // OpenAI GPT-6 family (Codex models)
+    // Codex. The long-context threshold applies to individual requests.
+    // Rates shared with ClickHouse/pastila#61 (30-minute cache writes).
+    'gpt-6.3-astra': { input: 8, output: 40, cache_read: 0.40, cache_creation: 10, long: true },
+    'gpt-6.2-astra': { input: 8, output: 40, cache_read: 0.40, cache_creation: 10, long: true },
+    'gpt-6.2-sol': { input: 2, output: 10, cache_read: 0.10, cache_creation: 2.50, long: true },
+    'gpt-6.1-terra': { input: 1, output: 5, cache_read: 0.05, cache_creation: 1.25, long: true },
     'gpt-6-astra': { input: 10, output: 50, cache_read: 1.00, cache_creation: 12.50 },
     'gpt-6-sol':   { input: 2, output: 10, cache_read: 0.20, cache_creation: 2.50 },
-    'gpt-6-luna':  { input: 0.10, output: 0.50, cache_read: 0.01, cache_creation: 0.125 },
+    'gpt-6-luna':  { input: 0.10, output: 0.50, cache_read: 0.01, cache_creation: 0.125, long: true },
     'gpt-6.1-sol': { input: 2, output: 10, cache_read: 0.10, cache_creation: 2.50 },
 };
 
@@ -953,10 +958,12 @@ function detectPricingTier(model) {
     if (fable) return Number(fable[1]) * 100 + Number(fable[2] || 0) >= 501 ? 'fable-5.1+' : 'fable';
     if (m.includes('fable') || m.includes('mythos')) return 'fable';
     // gpt-6-sol, gpt-6.1-sol, gpt-6.1-sol-codex, ...; a point release without its own price falls back to GPT-6.
-    const gpt6 = m.match(/gpt-6(?:\.(\d+))?\W?(astra|sol|luna)/);
+    const gpt6 = m.match(/gpt-6(?:\.(\d+))?\W?(astra|sol|luna|terra)/);
     if (gpt6) {
         const tier = `gpt-6.${gpt6[1]}-${gpt6[2]}`;
-        return PRICING[tier] ? tier : 'gpt-6-' + gpt6[2];
+        if (PRICING[tier]) return tier;
+        const base = 'gpt-6-' + gpt6[2];
+        if (PRICING[base]) return base;
     }
     if (m.includes('opus')) {
         // opus-5-5+ is $4/$20; opus-4-5 .. opus-5 are $5/$25; opus-4-0, opus-4-1, opus-4 are $15/$75.
@@ -975,15 +982,25 @@ function detectPricingTier(model) {
     return 'sonnet';
 }
 
-function computeCost(row) {
-    const tier = detectPricingTier(row.model);
-    const p = PRICING[tier];
-    return (
-        (Number(row.input_tokens) || 0) * p.input +
-        (Number(row.output_tokens) || 0) * p.output +
-        (Number(row.cache_read_tokens) || 0) * p.cache_read +
-        (Number(row.cache_creation_tokens) || 0) * p.cache_creation
-    ) / 1_000_000;
+const LONG_CONTEXT_THRESHOLD = 272000;
+
+function tokenCost(model, long, input, output, read, write) {
+    const p = PRICING[detectPricingTier(model)];
+    const inputCost = input * p.input + read * p.cache_read + write * p.cache_creation;
+    const high = p.long && long;
+    return (inputCost * (high ? 2 : 1) + output * p.output * (high ? 1.5 : 1)) / 1_000_000;
+}
+
+// Group by model and request size on the server so the list doesn't have
+// to download every request. Family queries group after deduplication.
+function costTokensSQL(model, input, output, read, write) {
+    return `sumMap([tuple(${model}, ${input} + ${read} + ${write} > ${LONG_CONTEXT_THRESHOLD})],
+                   [${input}], [${output}], [${read}], [${write}]) AS cost_tokens`;
+}
+
+function sessionCost([keys, inputs, outputs, reads, writes]) {
+    return keys.reduce((cost, [model, long], i) =>
+        cost + tokenCost(model, long, inputs[i], outputs[i], reads[i], writes[i]), 0);
 }
 
 // --- Query progress bar (JSONEachRowWithProgress streaming) ---
@@ -1243,7 +1260,7 @@ function mergePlanSessions() {
         s._plan_session_id = planId;
 
         // Recalculate cost and total tokens
-        s.cost = computeCost(s);
+        s.cost += plan.cost;
         s.total_tokens = (Number(s.input_tokens) || 0) + (Number(s.output_tokens) || 0) + (Number(s.cache_read_tokens) || 0) + (Number(s.cache_creation_tokens) || 0);
 
         planIds.add(planId);
@@ -1331,7 +1348,7 @@ async function mergeContinuationSessions(edges) {
     const sql = `SELECT
     session_id, project, started, ended, total_duration_sec,
     user_msgs, assistant_msgs, all_msgs,
-    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_tokens,
     api_duration_ms, summary, model, git_branch,
     plan_count, compaction_count, approved_count, rejected_count,
     lines_added, lines_removed,
@@ -1361,9 +1378,10 @@ SELECT
     sum(out_tok) AS output_tokens,
     sum(cr_tok) AS cache_read_tokens,
     sum(cc_tok) AS cache_creation_tokens,
+    ${costTokensSQL('request_model', 'in_tok', 'out_tok', 'cr_tok', 'cc_tok')},
     sumIf(duration_ms, type = 'system' AND subtype = 'turn_duration') AS api_duration_ms,
     anyIf(summary_txt, type = 'summary' AND summary_txt != '') AS summary,
-    anyIf(model, type = 'assistant' AND model NOT IN ('', '<synthetic>')) AS model,
+    anyIf(request_model, type = 'assistant' AND request_model NOT IN ('', '<synthetic>')) AS model,
     anyIf(git_branch, git_branch != '') AS git_branch,
     argMinIf(user_text, ts,
         type = 'user' AND content_kind = 'String' AND is_meta = false
@@ -1404,7 +1422,7 @@ FROM (
         any(data.durationMs::UInt32) AS duration_ms,
         any(data.subtype::String) AS subtype,
         any(data.summary::String) AS summary_txt,
-        any(data.message.model::String) AS model,
+        any(data.message.model::String) AS request_model,
         any(data.gitBranch::String) AS git_branch,
         any(is_plan) AS is_plan,
         any(is_approved) AS is_approved,
@@ -1412,7 +1430,7 @@ FROM (
         any(lines_added) AS la,
         any(lines_removed) AS lr
     FROM claude_code.raw FINAL
-    WHERE path NOT LIKE '%history.jsonl' AND data.sessionId::String IN (${memberList})
+    WHERE path NOT LIKE '%history.jsonl' AND data.type::String != 'codex_removed' AND data.sessionId::String IN (${memberList})
     GROUP BY family_id, uuid
 )
 GROUP BY family_id
@@ -1440,7 +1458,7 @@ GROUP BY family_id
         if (m) {
             for (const fld of numFields) if (m[fld] !== undefined) rep[fld] = Number(m[fld]) || 0;
             for (const fld of strFields) if (m[fld]) rep[fld] = m[fld];
-            rep.cost = computeCost(rep);
+            rep.cost = sessionCost(m.cost_tokens);
             rep.total_tokens = (Number(rep.input_tokens) || 0) + (Number(rep.output_tokens) || 0)
                 + (Number(rep.cache_read_tokens) || 0) + (Number(rep.cache_creation_tokens) || 0);
         }
@@ -1499,7 +1517,7 @@ async function loadSessions(userInvoked = false) {
         const sql = `SELECT
     session_id, project, started, ended, total_duration_sec,
     user_msgs, assistant_msgs, all_msgs,
-    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_tokens,
     api_duration_ms, summary, model, git_branch,
     plan_count, compaction_count, approved_count, rejected_count,
     substring(fq_full, 1, 300) AS first_question_text,
@@ -1530,6 +1548,9 @@ SELECT
     sum(data.message.usage.output_tokens::UInt64) AS output_tokens,
     sum(data.message.usage.cache_read_input_tokens::UInt64) AS cache_read_tokens,
     sum(data.message.usage.cache_creation_input_tokens::UInt64) AS cache_creation_tokens,
+    ${costTokensSQL('data.message.model::String', 'data.message.usage.input_tokens::UInt64',
+                    'data.message.usage.output_tokens::UInt64', 'data.message.usage.cache_read_input_tokens::UInt64',
+                    'data.message.usage.cache_creation_input_tokens::UInt64')},
     sumIf(data.durationMs::UInt32, data.type::String = 'system' AND data.subtype::String = 'turn_duration') AS api_duration_ms,
     anyIf(data.summary::String, data.type::String = 'summary' AND data.summary::String != '') AS summary,
     anyIf(data.message.model::String, data.type::String = 'assistant' AND data.message.model::String NOT IN ('', '<synthetic>')) AS model,
@@ -1554,7 +1575,7 @@ SELECT
     countIf(is_approved) AS approved_count,
     countIf(is_rejected) AS rejected_count
 FROM claude_code.raw FINAL
-WHERE path NOT LIKE '%history.jsonl'
+WHERE path NOT LIKE '%history.jsonl' AND data.type::String != 'codex_removed'
 GROUP BY session_id, project
 HAVING user_msgs > 0
 )
@@ -1569,7 +1590,7 @@ ORDER BY started DESC`;
         const lineMap = new Map(lineRows.map(r => [r.session_id, r]));
         const classMap = new Map(classRows.map(r => [r.session_id, r]));
         sessions.forEach(s => {
-            s.cost = computeCost(s);
+            s.cost = sessionCost(s.cost_tokens);
             s.total_tokens = (Number(s.input_tokens) || 0) + (Number(s.output_tokens) || 0) + (Number(s.cache_read_tokens) || 0) + (Number(s.cache_creation_tokens) || 0);
             const ls = lineMap.get(s.session_id);
             s.lines_added = ls ? Number(ls.lines_added) || 0 : 0;
@@ -1928,10 +1949,8 @@ async function fullTextSearch(query) {
         // doing so forces a full read of that large column and defeats the
         // index. Every matched row already contains the term, so ranking by
         // message kind is enough.
-        // No FINAL here (unlike the aggregate/transcript queries): this only
-        // computes set membership and a min() relevance per session, both of
-        // which are unchanged by ReplacingMergeTree duplicates -- so FINAL would
-        // only add merge cost and risk weakening text-index granule pruning.
+        // A Codex rollback can replace searchable text with an empty row.
+        // Search must see the replacement even before background merges.
         const sql = `SELECT
     data.sessionId::String AS session_id,
     min(multiIf(
@@ -1940,7 +1959,7 @@ async function fullTextSearch(query) {
         data.type::String = 'assistant', 2,
         3
     )) AS relevance
-FROM claude_code.raw
+FROM claude_code.raw FINAL
 WHERE search_text LIKE '%${escapedLower}%'
 GROUP BY session_id`;
         const rows = await queryClickHouse(sql, { signal: controller.signal });
@@ -1977,7 +1996,9 @@ async function loadTranscript(sessionId) {
     try {
         const sql = `SELECT
     data.sessionId::String AS sid,
-    data.type::String AS type,
+    path LIKE '%/rollout-%.jsonl' AS is_codex,
+    -- Older Codex imports kept usage on standalone system rows.
+    if(is_codex AND data.subtype::String = 'token_count', 'assistant', data.type::String) AS type,
     parseDateTime64BestEffortOrNull(data.timestamp::String) AS ts,
     data.timestamp::String AS raw_ts,
     data.cwd::String AS cwd,
@@ -2008,7 +2029,7 @@ async function loadTranscript(sessionId) {
     data.toolUseResult.stderr::String AS tool_result_stderr,
     tool_result_answers
 FROM claude_code.raw FINAL
-WHERE data.sessionId::String IN (${inClause})
+WHERE data.sessionId::String IN (${inClause}) AND data.type::String != 'codex_removed'
 ORDER BY ts`;
         const rows = await queryClickHouse(sql);
         // Resume-forks copy a shared prefix into each member file, so the same uuid
@@ -2103,13 +2124,41 @@ async function gzipBytes(bytes) {
     return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
+function messageUsage(r) {
+    return {
+        input_tokens: Number(r.input_tokens) || 0,
+        output_tokens: Number(r.output_tokens) || 0,
+        cache_read_input_tokens: Number(r.cache_read_tokens) || 0,
+        cache_creation_input_tokens: Number(r.cache_creation_tokens) || 0,
+    };
+}
+
 // Turn the loaded (flattened) transcript rows back into Claude Code transcript
 // records -- the shape pastila's session viewer parses. Only the fields the
 // viewer uses are carried, which keeps the upload small and avoids re-reading the
 // full raw JSON (toolUseResult blobs etc.) from ClickHouse.
 function transcriptToJsonl(rows) {
     const lines = [];
+    let parentUuid = null;
     for (const r of rows) {
+        if (r.is_codex) {
+            // Match the share skill. Local Codex transcripts also contain
+            // tools, reasoning and sidechains, which must stay local.
+            if (r.is_sidechain || !['user', 'assistant'].includes(r.type)) continue;
+            const content = JSON.parse(r.content || '[]').filter(b => b.type === 'text' && typeof b.text === 'string')
+                .map(b => ({ type: 'text', text: b.text }));
+            const message = { role: r.type, content };
+            if (r.type === 'assistant') {
+                if (r.model) message.model = r.model;
+                const usage = messageUsage(r);
+                if (Object.values(usage).some(Boolean)) message.usage = usage;
+            }
+            if (!content.length && !message.usage) continue;
+            const uuid = crypto.randomUUID();
+            lines.push(JSON.stringify({ type: r.type, uuid, parentUuid, timestamp: r.raw_ts || r.ts, message }));
+            parentUuid = uuid;
+            continue;
+        }
         const rec = { type: r.type };
         if (r.sid) rec.sessionId = r.sid;
         if (r.uuid) rec.uuid = r.uuid;
@@ -2128,12 +2177,7 @@ function transcriptToJsonl(rows) {
             rec.message = { role: r.role || r.type, content };
             if (r.model) rec.message.model = r.model;
             if (r.stop_reason) rec.message.stop_reason = r.stop_reason;
-            if (r.type === 'assistant') rec.message.usage = {
-                input_tokens: Number(r.input_tokens) || 0,
-                output_tokens: Number(r.output_tokens) || 0,
-                cache_read_input_tokens: Number(r.cache_read_tokens) || 0,
-                cache_creation_input_tokens: Number(r.cache_creation_tokens) || 0,
-            };
+            if (r.type === 'assistant') rec.message.usage = messageUsage(r);
         }
         const tur = {};
         if (r.tool_result_content) tur.content = r.tool_result_content;
@@ -2145,6 +2189,7 @@ function transcriptToJsonl(rows) {
         if (Object.keys(tur).length) rec.toolUseResult = tur;
         lines.push(JSON.stringify(rec));
     }
+    if (!lines.length) throw new Error('No visible messages to share');
     return lines.join('\n') + '\n';
 }
 
@@ -2181,8 +2226,10 @@ async function shareTranscript() {
     const btn = document.getElementById('share-btn');
     const status = document.getElementById('share-status');
     if (!transcriptData || transcriptData.length === 0) return;
-    if (!confirm('Upload this session to pastila.nl?\n\nIt is encrypted, but anyone with the link can read it, ' +
-                 'including tool calls and their output (file fragments, command output).')) return;
+    const details = transcriptData.some(r => r.is_codex)
+        ? 'Codex exports include text, models and token counts. Refresh older imports before sharing to exclude rolled-back turns.'
+        : 'Claude Code exports include tool calls and their output (file fragments, command output).';
+    if (!confirm('Upload this session to pastila.nl?\n\nIt is encrypted, but anyone with the link can read it. ' + details)) return;
     const data = transcriptData;
     btn.disabled = true;
     status.className = '';
@@ -2874,7 +2921,7 @@ function buildCumulativeMetrics() {
     if (!transcriptData || !transcriptData.length) { cumulativeMetrics = null; return; }
     cumulativeMetrics = new Array(transcriptData.length);
     let time0 = null;
-    let apiMs = 0, inTok = 0, outTok = 0, cacheRead = 0, cacheCreate = 0;
+    let apiMs = 0, inTok = 0, outTok = 0, cacheRead = 0, cacheCreate = 0, cost = 0;
     let userPrompts = 0, assistantMsgs = 0, thoughts = 0, tools = 0, compactions = 0, plans = 0;
     for (let i = 0; i < transcriptData.length; i++) {
         const msg = transcriptData[i];
@@ -2891,6 +2938,8 @@ function buildCumulativeMetrics() {
         }
         // Tokens (assistant messages)
         if (msg.type === 'assistant') {
+            const long = Number(msg.input_tokens) + Number(msg.cache_read_tokens) + Number(msg.cache_creation_tokens) > LONG_CONTEXT_THRESHOLD;
+            cost += tokenCost(msg.model, long, msg.input_tokens, msg.output_tokens, msg.cache_read_tokens, msg.cache_creation_tokens);
             inTok += Number(msg.input_tokens) || 0;
             outTok += Number(msg.output_tokens) || 0;
             cacheRead += Number(msg.cache_read_tokens) || 0;
@@ -2908,16 +2957,8 @@ function buildCumulativeMetrics() {
         }
 
         const elapsed = (ts && time0) ? Math.round((ts - time0) / 1000) : 0;
-        cumulativeMetrics[i] = { elapsed, apiMs, inTok, outTok, cacheRead, cacheCreate, userPrompts, assistantMsgs, thoughts, tools, compactions, plans };
+        cumulativeMetrics[i] = { elapsed, apiMs, cost, inTok, outTok, cacheRead, cacheCreate, userPrompts, assistantMsgs, thoughts, tools, compactions, plans };
     }
-}
-
-function computeCumulativeCost(m, sessionId) {
-    const session = sessions.find(s => s.session_id === sessionId);
-    const model = session ? session.model : '';
-    const tier = detectPricingTier(model);
-    const p = PRICING[tier];
-    return (m.inTok * p.input + m.outTok * p.output + m.cacheRead * p.cache_read + m.cacheCreate * p.cache_creation) / 1_000_000;
 }
 
 let lastScrollMetricsIdx = -1;
@@ -2945,14 +2986,11 @@ function updateScrollMetrics() {
 
     const wasHidden = metricsEl.style.display === 'none';
     const m = cumulativeMetrics[lastIdx];
-    const hashId = window.location.hash.slice('#session/'.length);
-    const sessionId = continuationRepOf.get(hashId) || hashId;
-    const cost = computeCumulativeCost(m, sessionId);
 
     metricsEl.style.display = 'flex';
     metricsEl.innerHTML =
         `<span>\u23F1 <span class="val">${formatDuration(m.elapsed)}</span></span>` +
-        `<span class="val">${formatCost(cost)}</span>` +
+        `<span class="val">${formatCost(m.cost)}</span>` +
         `<span>\u2193<span class="val">${formatNumber(m.inTok)}</span> \u2191<span class="val">${formatNumber(m.outTok)}</span> \u21CA<span class="val">${formatNumber(m.cacheRead)}</span> \u21C8<span class="val">${formatNumber(m.cacheCreate)}</span></span>` +
         `<span>User <span class="val">${m.userPrompts}</span></span>` +
         `<span>Agent <span class="val">${m.assistantMsgs}</span></span>` +

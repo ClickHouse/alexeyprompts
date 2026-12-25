@@ -2,7 +2,7 @@
 
 ### Alexey Prompts
 
-A viewer of Claude Code sessions with ClickHouse backend.
+A viewer of Claude Code and Codex sessions with a ClickHouse backend.
 
 ![Alexey Prompts](screenshot.png)
 
@@ -87,19 +87,30 @@ Options (environment variables):
 - `PROJECTS=/path/to/projects` — where the `.jsonl` files live (default
   `~/.claude/projects`); point this at a directory you sync other machines into.
 - `CODEX_SESSIONS=/path/to/sessions` — where Codex rollouts live (default
-  `~/.codex/sessions`; skipped if it doesn't exist). Thread titles are read from
+  `$CODEX_HOME/sessions` or `~/.codex/sessions`, skipped if absent). Thread titles are read from
   `session_index.jsonl` next to it (override with `CODEX_INDEX`).
 - `FORCE=1` — re-upload every local file, ignoring both the marker and what's
   already in ClickHouse.
 
-**Codex sessions** are uploaded by the same script. Codex writes a different
-format, so each rollout is converted into Claude Code-shaped rows on the way in
+**Codex sessions** use `upload_codex.py` next to `upload_incremental.sh`
+(Python 3.9+ with the standard library). It converts each active thread into Claude Code-shaped rows
 (prompts, replies, reasoning summaries, tool calls and outputs, token usage,
-turn durations, compactions, the thread title) and shows up in the viewer
-like any other session. Subagent threads are folded into their parent session
+turn durations, compactions, the thread title). Subagent threads are folded into their parent session
 as sidechains. The stored `path` is rewritten to
 `~/.codex/projects/<cwd>/rollout-….jsonl` so the `project` column works without
 schema changes.
+
+For reverted threads the importer reads the current rollout from `state_5.sqlite`
+next to `sessions` (or under `CODEX_SQLITE_HOME`). Forks include the visible
+history up to the fork point. If you sync sessions, keep the referenced files
+in `sessions` or `archived_sessions`. Ambiguous revisions or missing required
+history stop the upload without advancing the marker.
+
+**Upgrading an existing import** — run `FORCE=1 ./upload_incremental.sh` once
+with your usual connection settings to refresh unchanged sessions before sharing.
+The importer replaces discarded messages and obsolete usage rows with empty
+`codex_removed` records. When querying `raw` directly, use `FINAL` and filter
+out those records. Old versions can remain on disk until ClickHouse merges them.
 
 Edit `index.html` around CH_URL, CH_USER, CH_PASSWORD with your database credentials.
 
@@ -109,4 +120,8 @@ Open `index.html`.
 
 ### Do not share your sessions publicly
 
-The sessions contain tool calls and results, including fragments of arbitrary files. They may contain sensitive info, that's why it's not recommended to share sessions publicly.
+Anyone with a Share link can read the exported session. Claude Code exports
+include tool calls and results, which can contain fragments of arbitrary files.
+Codex exports include visible text, models and per-request token counts.
+Tool-only requests keep their usage with empty content. Review the text for
+sensitive information before sharing.
